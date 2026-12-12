@@ -30,6 +30,20 @@ local S = {
 	menuKey = Enum.KeyCode.RightShift,
 }
 
+-- ===== أزرار الكيبورد (غيّرها كما تبي) =====
+local KEYS = {
+	ding = Enum.KeyCode.J,        -- تشغيل/إيقاف auto ding
+	cash = Enum.KeyCode.K,        -- تشغيل/إيقاف auto cashout
+	verify = Enum.KeyCode.L,      -- تشغيل/إيقاف التحقق
+	exitPoint = Enum.KeyCode.U,   -- حفظ نقطة الخروج
+	homePoint = Enum.KeyCode.I,   -- حفظ نقطة الرجوع
+	distDown = Enum.KeyCode.Comma,
+	distUp = Enum.KeyCode.Period,
+	cashDown = Enum.KeyCode.Minus,
+	cashUp = Enum.KeyCode.Equals,
+	unlockMouse = Enum.KeyCode.LeftAlt, -- اضغط باستمرار لفك قفل الماوس
+}
+
 local dinged = {}
 local failed = {}
 local setStatus = function(_) end
@@ -628,8 +642,8 @@ end
 
 local dingBtn = makeButton("auto ding: OFF", 12, 56, W - 24, 36, 13)
 local cashBtn = makeButton("auto cashout: OFF", 12, 98, W - 24, 36, 13)
-local exitBtn = makeButton("📍 نقطة الخروج", 12, 140, 124, 30, 11)
-local homeBtn = makeButton("🏠 نقطة الرجوع", 144, 140, 124, 30, 11)
+local exitBtn = makeButton("📍 الخروج [U]", 12, 140, 124, 30, 11)
+local homeBtn = makeButton("🏠 الرجوع [I]", 144, 140, 124, 30, 11)
 
 local distLabel = makeLabel("المسافة: 45", 12, 180, 150, 28, 12)
 distLabel.TextColor3 = Color3.fromRGB(0, 255, 255)
@@ -641,9 +655,9 @@ cashLabel.TextColor3 = Color3.fromRGB(255, 0, 200)
 local cashMinus = makeButton("-", W - 84, 214, 34, 28, 16)
 local cashPlus = makeButton("+", W - 46, 214, 34, 28, 16)
 
-local verifyBtn = makeButton("✔ تحقق من الـ ding: ON", 12, 248, W - 24, 28, 11)
+local verifyBtn = makeButton("✔ تحقق [L]: ON", 12, 248, W - 24, 28, 11)
 
-local hint = makeLabel("إخفاء/إظهار: RightShift", 12, 284, W - 24, 16, 10, Enum.Font.Gotham)
+local hint = makeLabel("RightShift إخفاء | اضغط Alt لفك قفل الماوس", 12, 284, W - 24, 16, 10, Enum.Font.Gotham)
 hint.TextColor3 = Color3.fromRGB(150, 150, 190)
 
 local function paintToggle(btn, on, onText, offText)
@@ -656,15 +670,15 @@ local function paintToggle(btn, on, onText, offText)
 end
 
 refreshUi = function()
-	paintToggle(dingBtn, S.autoDing, "auto ding: ON", "auto ding: OFF")
-	paintToggle(cashBtn, S.autoCash, "auto cashout: ON", "auto cashout: OFF")
-	paintToggle(verifyBtn, S.verify, "✔ تحقق من الـ ding: ON", "✔ تحقق من الـ ding: OFF")
+	paintToggle(dingBtn, S.autoDing, "auto ding [J]: ON", "auto ding [J]: OFF")
+	paintToggle(cashBtn, S.autoCash, "auto cashout [K]: ON", "auto cashout [K]: OFF")
+	paintToggle(verifyBtn, S.verify, "✔ تحقق [L]: ON", "✔ تحقق [L]: OFF")
 	local running = S.autoDing or S.autoCash
 	local c = running and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 40, 80)
 	TweenService:Create(led, TweenInfo.new(0.3), { BackgroundColor3 = c }):Play()
 	ledStroke.Color = c
-	distLabel.Text = "المسافة: " .. S.nearDistance
-	cashLabel.Text = "تصريف كل: " .. S.cashEvery
+	distLabel.Text = "المسافة: " .. S.nearDistance .. "  ( , . )"
+	cashLabel.Text = "تصريف كل: " .. S.cashEvery .. "  ( - = )"
 end
 
 setStatus = function(t)
@@ -676,7 +690,7 @@ local function getRootNow()
 	return c and c:FindFirstChild("HumanoidRootPart")
 end
 
-dingBtn.MouseButton1Click:Connect(function()
+local function toggleDing()
 	S.autoDing = not S.autoDing
 	if S.autoDing then
 		local r = getRootNow()
@@ -688,54 +702,93 @@ dingBtn.MouseButton1Click:Connect(function()
 		setStatus("⏸️ متوقف")
 	end
 	refreshUi()
-end)
+end
 
-cashBtn.MouseButton1Click:Connect(function()
+local function toggleCash()
 	if not S.autoCash and not S.exitCF then
 		setStatus("⚠️ حدد نقطة الخروج أولاً (وقف برا الباب)")
 		return
 	end
 	S.autoCash = not S.autoCash
 	refreshUi()
-end)
+end
 
-exitBtn.MouseButton1Click:Connect(function()
+local function saveExit()
 	local r = getRootNow()
 	if r then
 		S.exitCF = r.CFrame
 		setStatus("✅ تم حفظ نقطة الخروج")
 	end
-end)
+end
 
-homeBtn.MouseButton1Click:Connect(function()
+local function saveHome()
 	local r = getRootNow()
 	if r then
 		S.homeCF = r.CFrame
 		setStatus("✅ تم حفظ نقطة الرجوع")
 	end
-end)
+end
 
-verifyBtn.MouseButton1Click:Connect(function()
+local function toggleVerify()
 	S.verify = not S.verify
 	S.failStreak = 0
 	refreshUi()
+end
+
+local function changeDist(d)
+	S.nearDistance = math.clamp(S.nearDistance + d, 10, 120)
+	refreshUi()
+end
+
+local function changeCash(d)
+	S.cashEvery = math.clamp(S.cashEvery + d, 1, 60)
+	refreshUi()
+end
+
+-- الأزرار (للي ماوسه حر)
+dingBtn.MouseButton1Click:Connect(toggleDing)
+cashBtn.MouseButton1Click:Connect(toggleCash)
+exitBtn.MouseButton1Click:Connect(saveExit)
+homeBtn.MouseButton1Click:Connect(saveHome)
+verifyBtn.MouseButton1Click:Connect(toggleVerify)
+distMinus.MouseButton1Click:Connect(function() changeDist(-5) end)
+distPlus.MouseButton1Click:Connect(function() changeDist(5) end)
+cashMinus.MouseButton1Click:Connect(function() changeCash(-1) end)
+cashPlus.MouseButton1Click:Connect(function() changeCash(1) end)
+
+-- الكيبورد (يشتغل حتى مع قفل الماوس)
+local keyActions = {
+	[KEYS.ding] = toggleDing,
+	[KEYS.cash] = toggleCash,
+	[KEYS.verify] = toggleVerify,
+	[KEYS.exitPoint] = saveExit,
+	[KEYS.homePoint] = saveHome,
+	[KEYS.distDown] = function() changeDist(-5) end,
+	[KEYS.distUp] = function() changeDist(5) end,
+	[KEYS.cashDown] = function() changeCash(-1) end,
+	[KEYS.cashUp] = function() changeCash(1) end,
+}
+
+UserInputService.InputBegan:Connect(function(input)
+	if not screenGui.Parent or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	local action = keyActions[input.KeyCode]
+	if action then
+		action()
+	end
 end)
 
-distMinus.MouseButton1Click:Connect(function()
-	S.nearDistance = math.max(10, S.nearDistance - 5)
-	refreshUi()
-end)
-distPlus.MouseButton1Click:Connect(function()
-	S.nearDistance = math.min(120, S.nearDistance + 5)
-	refreshUi()
-end)
-cashMinus.MouseButton1Click:Connect(function()
-	S.cashEvery = math.max(1, S.cashEvery - 1)
-	refreshUi()
-end)
-cashPlus.MouseButton1Click:Connect(function()
-	S.cashEvery = math.min(60, S.cashEvery + 1)
-	refreshUi()
+-- اضغط Alt مطوّلاً لفك قفل الماوس مؤقتاً (عشان تضغط الأزرار)
+RunService:BindToRenderStep("PHOTO_FE_MOUSE", Enum.RenderPriority.Camera.Value + 1, function()
+	if not screenGui.Parent then
+		RunService:UnbindFromRenderStep("PHOTO_FE_MOUSE")
+		return
+	end
+	if UserInputService:IsKeyDown(KEYS.unlockMouse) then
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		UserInputService.MouseIconEnabled = true
+	end
 end)
 
 -- إخفاء/إظهار
