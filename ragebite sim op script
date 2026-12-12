@@ -24,10 +24,14 @@ local S = {
 	homeCF = nil,         -- مكان الرجوع داخل المحل
 	busy = false,
 	pausedUntil = 0,
+	verify = true,        -- تحقق إن الـ ding انحسب فعلاً
+	maxAttempts = 3,      -- عدد المحاولات لكل متسوق
+	failStreak = 0,
 	menuKey = Enum.KeyCode.RightShift,
 }
 
 local dinged = {}
+local failed = {}
 local setStatus = function(_) end
 local refreshUi = function() end
 
@@ -115,15 +119,22 @@ local function pickShopper(shoppers)
 			dinged[m] = nil
 		end
 	end
+	local function usable(e)
+		return not (failed[e.model] and failed[e.model] > os.clock())
+	end
 	local remaining = {}
 	for _, e in ipairs(shoppers) do
-		if not dinged[e.model] then
+		if not dinged[e.model] and usable(e) then
 			table.insert(remaining, e)
 		end
 	end
 	if #remaining == 0 then
 		table.clear(dinged)
-		remaining = shoppers
+		for _, e in ipairs(shoppers) do
+			if usable(e) then
+				table.insert(remaining, e)
+			end
+		end
 	end
 	if #remaining == 0 then
 		return nil
@@ -134,14 +145,190 @@ local function pickShopper(shoppers)
 	return remaining[1]
 end
 
-local function performDing()
-	local vp = camera.ViewportSize
+local SoundService = game:GetService("SoundService")
+
+-- ===== التحقق من الـ ding =====
+-- إشارات التأكيد: زيادة عداد الـ views، صوت جديد، تغيّر أنميشن/خصائص المتسوق
+local IGNORE_SOUNDS = {
+	Running = true, RunningSound = true, Jumping = true, Landing = true, Climbing = true,
+	GettingUp = true, FreeFalling = true, Splash = true, Swimming = true,
+}
+
+local viewsLabel, lastViewsScan = nil, 0
+local function readViews()
+	if not (viewsLabel and viewsLabel.Parent) then
+		viewsLabel = nil
+		if os.clock() - lastViewsScan < 10 then
+			return nil
+		end
+		lastViewsScan = os.clock()
+		for _, d in ipairs(playerGui:GetDescendants()) do
+			if d:IsA("TextLabel") then
+				local t = string.lower(d.Text)
+				local n = string.lower(d.Name)
+				if (string.find(t, "view", 1, true) or string.find(n, "view", 1, true)) and string.find(t, "%d") then
+					viewsLabel = d
+					break
+				end
+			end
+		end
+	end
+	if not viewsLabel then
+		return nil
+	end
+	local digits = string.match(viewsLabel.Text, "[%d,]+")
+	if not digits then
+		return nil
+	end
+	return tonumber((string.gsub(digits, ",", "")))
+end
+
+local function getTracks(model)
+	local set = {}
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local src = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+	if src then
+		local ok, tracks = pcall(function()
+			return src:GetPlayingAnimationTracks()
+		end)
+		if ok then
+			for _, t in ipairs(tracks) do
+				local id = t.Animation and t.Animation.AnimationId or ""
+				set[id .. "|" .. t.Name] = true
+			end
+		end
+	end
+	return set
+end
+
+local function snapshot(model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local attrs = {}
+	for k, v in pairs(model:GetAttributes()) do
+		attrs[k] = v
+	end
+	return {
+		tracks = getTracks(model),
+		attrs = attrs,
+		walk = hum and hum.WalkSpeed,
+		views = readViews(),
+	}
+end
+
+local function watchSignals(model, flag)
+	local conns = {}
+	local function hook(d)
+		if d:IsA("Sound") and not IGNORE_SOUNDS[d.Name] then
+			table.insert(conns, d.Played:Connect(function()
+				flag.hit = true
+			end))
+		end
+	end
+	for _, c in ipairs({ SoundService, player.Character, model, workspace.CurrentCamera }) do
+		if c then
+			for _, d in ipairs(c:GetDescendants()) do
+				hook(d)
+			end
+			table.insert(conns, c.DescendantAdded:Connect(function(d)
+				if d:IsA("Sound") and not IGNORE_SOUNDS[d.Name] then
+					flag.hit = true
+				end
+			end))
+		end
+	end
+	return conns
+end
+
+local function changed(model, snap, flag)
+	if flag.hit then
+		return true
+	end
+	local v = readViews()
+	if v and snap.views and v > snap.views then
+		return true
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum and snap.walk and hum.WalkSpeed ~= snap.walk then
+		return true
+	end
+	for k in pairs(getTracks(model)) do
+		if not snap.tracks[k] then
+			return true
+		end
+	end
+	for k, val in pairs(model:GetAttributes()) do
+		if snap.attrs[k] ~= val then
+			return true
+		end
+	end
+	return false
+end
+
+-- يوجّه الكاميرا للمتسوق ويضغط بنص الشاشة
+local function aimAndClick(part, fromPos)
+	local cam = workspace.CurrentCamera
+	local prev = cam.CameraType
+	local changedCam = false
+	if prev ~= Enum.CameraType.Scriptable then
+		changedCam = pcall(function()
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = CFrame.lookAt(fromPos + Vector3.new(0, 3, 0), part.Position + Vector3.new(0, 1.5, 0))
+		end)
+		task.wait(0.05)
+	end
+	local vp = cam.ViewportSize
 	local x, y = vp.X * 0.5, vp.Y * 0.5
 	VirtualInputManager:SendMouseMoveEvent(x, y, game)
 	task.wait(0.03)
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
 	task.wait(0.05)
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	if changedCam then
+		pcall(function()
+			cam.CameraType = prev
+		end)
+	end
+end
+
+-- ينتقل للمتسوق ويكرر المحاولة (يلحقه لو تحرك) لين يتأكد إن الـ ding انحسب
+local function tryDing(entry, root, humanoid)
+	local model, part = entry.model, entry.part
+	local attempts = S.verify and S.maxAttempts or 1
+	local snap = S.verify and snapshot(model) or nil
+	local flag = { hit = false }
+	local conns = S.verify and watchSignals(model, flag) or {}
+	local verified = not S.verify
+
+	for i = 1, attempts do
+		if not (model.Parent and part.Parent) or humanoid.Health <= 0 then
+			break
+		end
+		local standPos = (part.CFrame * CFrame.new(0, 0, 3.5)).Position
+		local lookAt = Vector3.new(part.Position.X, standPos.Y, part.Position.Z)
+		teleport(root, humanoid, CFrame.lookAt(standPos, lookAt))
+		task.wait(0.1)
+		setStatus(("📸 محاولة %d/%d"):format(i, attempts))
+		aimAndClick(part, standPos)
+
+		if S.verify then
+			local t0 = os.clock()
+			while os.clock() - t0 < 0.6 do
+				if changed(model, snap, flag) then
+					verified = true
+					break
+				end
+				task.wait(0.05)
+			end
+			if verified then
+				break
+			end
+		end
+	end
+
+	for _, c in ipairs(conns) do
+		c:Disconnect()
+	end
+	return verified
 end
 
 -- ================== التصريف والهروب ==================
@@ -215,28 +402,38 @@ local function step()
 			return
 		end
 
-		setStatus("📸 تصوير...")
 		local back = root.CFrame
-		local standPos = (entry.part.CFrame * CFrame.new(0, 0, 3.5)).Position
-		local lookAt = Vector3.new(entry.part.Position.X, standPos.Y, entry.part.Position.Z)
-		teleport(root, humanoid, CFrame.lookAt(standPos, lookAt))
-		task.wait(0.1)
+		local confirmed = tryDing(entry, root, humanoid)
 
-		if S.autoDing then
-			performDing()
+		if confirmed then
 			dinged[entry.model] = true
 			S.dingCount += 1
 			S.totalDings += 1
-			task.wait(0.12)
+			S.failStreak = 0
+		else
+			failed[entry.model] = os.clock() + 20 -- تخطّاه 20 ثانية
+			S.failStreak += 1
+			if S.verify and S.failStreak >= 6 then
+				S.verify = false
+				S.failStreak = 0
+				refreshUi()
+			end
 		end
 
+		task.wait(0.1)
 		teleport(root, humanoid, back)
 
-		if S.autoCash and S.exitCF and S.dingCount >= S.cashEvery then
+		if confirmed and S.autoCash and S.exitCF and S.dingCount >= S.cashEvery then
 			cashOut(root, humanoid)
 		end
 
-		setStatus(("✅ Ding: %d | للتصريف: %d/%d"):format(S.totalDings, S.dingCount, S.cashEvery))
+		if confirmed then
+			setStatus(("✅ Ding مؤكد: %d | للتصريف: %d/%d"):format(S.totalDings, S.dingCount, S.cashEvery))
+		elseif S.verify then
+			setStatus("❌ ما انحسب، تخطيته وبروح لغيره")
+		else
+			setStatus("⚠️ ما قدرت أتأكد من الـ ding، عطلت التحقق")
+		end
 		task.wait(S.dingDelay)
 	end)
 
@@ -290,7 +487,7 @@ if playerGui:FindFirstChild("PHOTO_FE") then
 	playerGui.PHOTO_FE:Destroy()
 end
 
-local W, H = 280, 272
+local W, H = 280, 306
 
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "PHOTO_FE"
@@ -444,7 +641,9 @@ cashLabel.TextColor3 = Color3.fromRGB(255, 0, 200)
 local cashMinus = makeButton("-", W - 84, 214, 34, 28, 16)
 local cashPlus = makeButton("+", W - 46, 214, 34, 28, 16)
 
-local hint = makeLabel("إخفاء/إظهار: RightShift", 12, 250, W - 24, 16, 10, Enum.Font.Gotham)
+local verifyBtn = makeButton("✔ تحقق من الـ ding: ON", 12, 248, W - 24, 28, 11)
+
+local hint = makeLabel("إخفاء/إظهار: RightShift", 12, 284, W - 24, 16, 10, Enum.Font.Gotham)
 hint.TextColor3 = Color3.fromRGB(150, 150, 190)
 
 local function paintToggle(btn, on, onText, offText)
@@ -459,6 +658,7 @@ end
 refreshUi = function()
 	paintToggle(dingBtn, S.autoDing, "auto ding: ON", "auto ding: OFF")
 	paintToggle(cashBtn, S.autoCash, "auto cashout: ON", "auto cashout: OFF")
+	paintToggle(verifyBtn, S.verify, "✔ تحقق من الـ ding: ON", "✔ تحقق من الـ ding: OFF")
 	local running = S.autoDing or S.autoCash
 	local c = running and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 40, 80)
 	TweenService:Create(led, TweenInfo.new(0.3), { BackgroundColor3 = c }):Play()
@@ -513,6 +713,12 @@ homeBtn.MouseButton1Click:Connect(function()
 		S.homeCF = r.CFrame
 		setStatus("✅ تم حفظ نقطة الرجوع")
 	end
+end)
+
+verifyBtn.MouseButton1Click:Connect(function()
+	S.verify = not S.verify
+	S.failStreak = 0
+	refreshUi()
 end)
 
 distMinus.MouseButton1Click:Connect(function()
