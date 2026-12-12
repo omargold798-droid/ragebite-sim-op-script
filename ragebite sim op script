@@ -15,7 +15,10 @@ local S = {
 	autoCash = false,     -- تصريف الفيوز تلقائي (الخروج من الباب)
 	nearDistance = 45,    -- مسافة البحث عن المتسوقين
 	policeDist = 35,      -- مسافة خطر الشرطة/الأمن
-	dingDelay = 0.85,     -- انتظار بين كل ding
+	dingDelay = 1.5,      -- انتظار بين كل متسوق وثاني
+	clickCooldown = 1.1,  -- أقل وقت بين ضغطتين (كولداون اللعبة)
+	settleTime = 0.35,    -- وقفة بعد الوصول للمتسوق قبل الضغط
+	verifyWindow = 1.2,   -- مدة انتظار تأكيد الـ ding
 	cashEvery = 8,        -- تصريف بعد كم ding
 	cashWait = 2.5,       -- مدة الوقوف برا الباب
 	dingCount = 0,
@@ -41,6 +44,8 @@ local KEYS = {
 	distUp = Enum.KeyCode.Period,
 	cashDown = Enum.KeyCode.Minus,
 	cashUp = Enum.KeyCode.Equals,
+	delayDown = Enum.KeyCode.LeftBracket,   -- أسرع
+	delayUp = Enum.KeyCode.RightBracket,    -- أبطأ
 	unlockMouse = Enum.KeyCode.LeftAlt, -- اضغط باستمرار لفك قفل الماوس
 }
 
@@ -304,7 +309,9 @@ local function aimAndClick(part, fromPos)
 	end
 end
 
--- ينتقل للمتسوق ويكرر المحاولة (يلحقه لو تحرك) لين يتأكد إن الـ ding انحسب
+-- يلصق نفسه بالمتسوق (حتى لو يمشي)، ويكرر المحاولة لين يتأكد إن الـ ding انحسب
+local lastClick = 0
+
 local function tryDing(entry, root, humanoid)
 	local model, part = entry.model, entry.part
 	local attempts = S.verify and S.maxAttempts or 1
@@ -313,20 +320,42 @@ local function tryDing(entry, root, humanoid)
 	local conns = S.verify and watchSignals(model, flag) or {}
 	local verified = not S.verify
 
+	local standPos = part.Position
+	local function placeBeside()
+		standPos = (part.CFrame * CFrame.new(0, 0, 3)).Position
+		local lookAt = Vector3.new(part.Position.X, standPos.Y, part.Position.Z)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = CFrame.lookAt(standPos, lookAt)
+	end
+
+	root.Anchored = true
+	placeBeside()
+	local follow = RunService.Heartbeat:Connect(function()
+		if part.Parent then
+			placeBeside()
+		end
+	end)
+
+	task.wait(S.settleTime)
+
 	for i = 1, attempts do
 		if not (model.Parent and part.Parent) or humanoid.Health <= 0 then
 			break
 		end
-		local standPos = (part.CFrame * CFrame.new(0, 0, 3.5)).Position
-		local lookAt = Vector3.new(part.Position.X, standPos.Y, part.Position.Z)
-		teleport(root, humanoid, CFrame.lookAt(standPos, lookAt))
-		task.wait(0.1)
+
+		-- احترم كولداون الضغط
+		local remain = S.clickCooldown - (os.clock() - lastClick)
+		if remain > 0 then
+			task.wait(remain)
+		end
+
 		setStatus(("📸 محاولة %d/%d"):format(i, attempts))
+		lastClick = os.clock()
 		aimAndClick(part, standPos)
 
 		if S.verify then
 			local t0 = os.clock()
-			while os.clock() - t0 < 0.6 do
+			while os.clock() - t0 < S.verifyWindow do
 				if changed(model, snap, flag) then
 					verified = true
 					break
@@ -339,6 +368,9 @@ local function tryDing(entry, root, humanoid)
 		end
 	end
 
+	follow:Disconnect()
+	root.Anchored = false
+	settle(root, humanoid)
 	for _, c in ipairs(conns) do
 		c:Disconnect()
 	end
@@ -425,7 +457,7 @@ local function step()
 			S.totalDings += 1
 			S.failStreak = 0
 		else
-			failed[entry.model] = os.clock() + 20 -- تخطّاه 20 ثانية
+			failed[entry.model] = os.clock() + 10 -- تخطّاه 10 ثواني
 			S.failStreak += 1
 			if S.verify and S.failStreak >= 6 then
 				S.verify = false
@@ -501,7 +533,7 @@ if playerGui:FindFirstChild("PHOTO_FE") then
 	playerGui.PHOTO_FE:Destroy()
 end
 
-local W, H = 280, 306
+local W, H = 280, 340
 
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "PHOTO_FE"
@@ -655,9 +687,14 @@ cashLabel.TextColor3 = Color3.fromRGB(255, 0, 200)
 local cashMinus = makeButton("-", W - 84, 214, 34, 28, 16)
 local cashPlus = makeButton("+", W - 46, 214, 34, 28, 16)
 
-local verifyBtn = makeButton("✔ تحقق [L]: ON", 12, 248, W - 24, 28, 11)
+local delayLabel = makeLabel("التأخير: 1.5s", 12, 248, 170, 28, 12)
+delayLabel.TextColor3 = Color3.fromRGB(140, 120, 255)
+local delayMinus = makeButton("-", W - 84, 248, 34, 28, 16)
+local delayPlus = makeButton("+", W - 46, 248, 34, 28, 16)
 
-local hint = makeLabel("RightShift إخفاء | اضغط Alt لفك قفل الماوس", 12, 284, W - 24, 16, 10, Enum.Font.Gotham)
+local verifyBtn = makeButton("✔ تحقق [L]: ON", 12, 282, W - 24, 28, 11)
+
+local hint = makeLabel("RightShift إخفاء | اضغط Alt لفك قفل الماوس", 12, 318, W - 24, 16, 10, Enum.Font.Gotham)
 hint.TextColor3 = Color3.fromRGB(150, 150, 190)
 
 local function paintToggle(btn, on, onText, offText)
@@ -679,6 +716,7 @@ refreshUi = function()
 	ledStroke.Color = c
 	distLabel.Text = "المسافة: " .. S.nearDistance .. "  ( , . )"
 	cashLabel.Text = "تصريف كل: " .. S.cashEvery .. "  ( - = )"
+	delayLabel.Text = ("التأخير: %.2fs  ( [ ] )"):format(S.dingDelay)
 end
 
 setStatus = function(t)
@@ -745,6 +783,11 @@ local function changeCash(d)
 	refreshUi()
 end
 
+local function changeDelay(d)
+	S.dingDelay = math.clamp(S.dingDelay + d, 0.5, 6)
+	refreshUi()
+end
+
 -- الأزرار (للي ماوسه حر)
 dingBtn.MouseButton1Click:Connect(toggleDing)
 cashBtn.MouseButton1Click:Connect(toggleCash)
@@ -755,6 +798,8 @@ distMinus.MouseButton1Click:Connect(function() changeDist(-5) end)
 distPlus.MouseButton1Click:Connect(function() changeDist(5) end)
 cashMinus.MouseButton1Click:Connect(function() changeCash(-1) end)
 cashPlus.MouseButton1Click:Connect(function() changeCash(1) end)
+delayMinus.MouseButton1Click:Connect(function() changeDelay(-0.25) end)
+delayPlus.MouseButton1Click:Connect(function() changeDelay(0.25) end)
 
 -- الكيبورد (يشتغل حتى مع قفل الماوس)
 local keyActions = {
@@ -767,6 +812,8 @@ local keyActions = {
 	[KEYS.distUp] = function() changeDist(5) end,
 	[KEYS.cashDown] = function() changeCash(-1) end,
 	[KEYS.cashUp] = function() changeCash(1) end,
+	[KEYS.delayDown] = function() changeDelay(-0.25) end,
+	[KEYS.delayUp] = function() changeDelay(0.25) end,
 }
 
 UserInputService.InputBegan:Connect(function(input)
