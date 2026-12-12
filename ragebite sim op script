@@ -1,24 +1,59 @@
+-- PHOTO FE v2 | Auto Ding + Auto Cashout + Police Escape | Neon UI
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local playerGui = player:WaitForChild("PlayerGui")
 
-local autoShootPhoto = false
-local nearDistance = 45
-local policeAlertDistance = 35
-local clickCooldown = 0.85
-local isBusy = false
-local menuKey = Enum.KeyCode.RightShift
+-- ================== الإعدادات والحالة ==================
+local S = {
+	autoDing = false,     -- تصوير/ding تلقائي
+	autoCash = false,     -- تصريف الفيوز تلقائي (الخروج من الباب)
+	nearDistance = 45,    -- مسافة البحث عن المتسوقين
+	policeDist = 35,      -- مسافة خطر الشرطة/الأمن
+	dingDelay = 0.85,     -- انتظار بين كل ding
+	cashEvery = 8,        -- تصريف بعد كم ding
+	cashWait = 2.5,       -- مدة الوقوف برا الباب
+	dingCount = 0,
+	totalDings = 0,
+	exitCF = nil,         -- نقطة برا الباب الأمامي
+	homeCF = nil,         -- مكان الرجوع داخل المحل
+	busy = false,
+	pausedUntil = 0,
+	menuKey = Enum.KeyCode.RightShift,
+}
 
-local safeCFrame = nil
-local dingedNpcs = {}
-local refreshToggleUi
+local dinged = {}
+local setStatus = function(_) end
+local refreshUi = function() end
 
-local function clearMotion(root, humanoid)
+-- ================== أدوات مساعدة ==================
+local function getRoot(model)
+	return model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("UpperTorso")
+		or model:FindFirstChild("Torso")
+		or model:FindFirstChild("LowerTorso")
+		or model:FindFirstChild("Head")
+		or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local KEYWORDS = { "police", "cop", "security", "guard", "شرط", "امن", "أمن" }
+local function isPolice(model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local n = string.lower(model.Name .. " " .. (hum and hum.DisplayName or ""))
+	for _, k in ipairs(KEYWORDS) do
+		if string.find(n, k, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function settle(root, humanoid)
 	if root then
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
@@ -30,133 +65,78 @@ local function clearMotion(root, humanoid)
 	end
 end
 
-local function getCharacterRootPart(model)
-	if not model then
-		return nil
-	end
-	return model:FindFirstChild("HumanoidRootPart")
-		or model:FindFirstChild("UpperTorso")
-		or model:FindFirstChild("Torso")
-		or model:FindFirstChild("LowerTorso")
-		or model:FindFirstChild("Head")
-		or model:FindFirstChildWhichIsA("BasePart")
+local function teleport(root, humanoid, cf)
+	root.Anchored = true
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = cf
+	task.wait(0.08)
+	root.Anchored = false
+	settle(root, humanoid)
 end
 
-local function isRealPlayerCharacter(model)
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr.Character and model == plr.Character then
-			return true
-		end
-	end
-	return false
-end
-
-local function isPoliceOrSecurity(model)
-	local nameLower = string.lower(model.Name)
-	return string.find(nameLower, "police", 1, true) ~= nil
-		or string.find(nameLower, "cop", 1, true) ~= nil
-		or string.find(nameLower, "security", 1, true) ~= nil
-		or string.find(nameLower, "guard", 1, true) ~= nil
-		or string.find(nameLower, "شرط", 1, true) ~= nil
-		or string.find(nameLower, "امن", 1, true) ~= nil
-		or string.find(nameLower, "أمن", 1, true) ~= nil
-end
-
-local function scanArea(myRoot)
+-- يمسح حول نقطة معينة: يرجع (في شرطة؟، قائمة متسوقين)
+local function scanArea(center)
 	local params = OverlapParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	if player.Character then
-		params.FilterDescendantsInstances = {player.Character}
+		params.FilterDescendantsInstances = { player.Character }
 	end
 
-	local radius = math.max(nearDistance, policeAlertDistance)
-	local parts = workspace:GetPartBoundsInRadius(myRoot.Position, radius, params)
+	local radius = math.max(S.nearDistance, S.policeDist)
+	local parts = workspace:GetPartBoundsInRadius(center, radius, params)
 
-	local checkedModels = {}
-	local shoppers = {}
-	local policeDetected = false
-
+	local checked, shoppers, police = {}, {}, false
 	for _, part in ipairs(parts) do
 		local model = part:FindFirstAncestorOfClass("Model")
-		if model and not checkedModels[model] and not isRealPlayerCharacter(model) then
-			local humanoid = model:FindFirstChildOfClass("Humanoid")
-			if humanoid and humanoid.Health > 0 then
-				checkedModels[model] = true
-				local targetPart = getCharacterRootPart(model)
-				if targetPart then
-					local distance = (targetPart.Position - myRoot.Position).Magnitude
-					if isPoliceOrSecurity(model) then
-						if distance <= policeAlertDistance then
-							policeDetected = true
+		if model and not checked[model] and not Players:GetPlayerFromCharacter(model) then
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				checked[model] = true
+				local tp = getRoot(model)
+				if tp then
+					local d = (tp.Position - center).Magnitude
+					if isPolice(model) then
+						if d <= S.policeDist then
+							police = true
 						end
-					elseif distance > 1 and distance <= nearDistance then
-						table.insert(shoppers, {
-							model = model,
-							part = targetPart,
-							distance = distance
-						})
+					elseif d > 1 and d <= S.nearDistance then
+						table.insert(shoppers, { model = model, part = tp, distance = d })
 					end
 				end
 			end
 		end
 	end
-
-	return policeDetected, shoppers
+	return police, shoppers
 end
 
-local function escapeToSafety(root, humanoid)
-	autoShootPhoto = false
-	if refreshToggleUi then
-		refreshToggleUi()
-	end
-	if not root then
-		return
-	end
-
-	local escapeCFrame = safeCFrame or (root.CFrame * CFrame.new(0, 2, -65))
-	root.Anchored = true
-	root.CFrame = escapeCFrame
-	task.wait(0.1)
-	root.Anchored = false
-	clearMotion(root, humanoid)
-end
-
-local function selectNextShopper(shoppers)
-	if #shoppers == 0 then
-		return nil, nil
-	end
-
-	for npcModel in pairs(dingedNpcs) do
-		if not npcModel or not npcModel.Parent then
-			dingedNpcs[npcModel] = nil
+local function pickShopper(shoppers)
+	for m in pairs(dinged) do
+		if not m or not m.Parent then
+			dinged[m] = nil
 		end
 	end
-
 	local remaining = {}
-	for _, entry in ipairs(shoppers) do
-		if not dingedNpcs[entry.model] then
-			table.insert(remaining, entry)
+	for _, e in ipairs(shoppers) do
+		if not dinged[e.model] then
+			table.insert(remaining, e)
 		end
 	end
-
 	if #remaining == 0 then
-		table.clear(dingedNpcs)
+		table.clear(dinged)
 		remaining = shoppers
 	end
-
+	if #remaining == 0 then
+		return nil
+	end
 	table.sort(remaining, function(a, b)
 		return a.distance < b.distance
 	end)
-
-	local chosen = remaining[1]
-	return chosen.model, chosen.part
+	return remaining[1]
 end
 
-local function performDingClick()
-	local viewport = camera.ViewportSize
-	local x = viewport.X * 0.5
-	local y = viewport.Y * 0.5
-
+local function performDing()
+	local vp = camera.ViewportSize
+	local x, y = vp.X * 0.5, vp.Y * 0.5
 	VirtualInputManager:SendMouseMoveEvent(x, y, game)
 	task.wait(0.03)
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
@@ -164,58 +144,112 @@ local function performDingClick()
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 end
 
-local function stepAutomation()
-	if isBusy then
+-- ================== التصريف والهروب ==================
+-- ينتقل لبرا الباب الأمامي، ينتظر (الفيوز تتحول كاش)، ثم يرجع للمحل
+local function cashOut(root, humanoid, reason)
+	if not S.exitCF then
+		return false
+	end
+	setStatus(reason or "💰 تصريف الفيوز...")
+	local back = S.homeCF or root.CFrame
+	teleport(root, humanoid, S.exitCF)
+	humanoid:MoveTo(S.exitCF.Position + S.exitCF.LookVector * 6)
+	task.wait(S.cashWait)
+	teleport(root, humanoid, back)
+	S.dingCount = 0
+	return true
+end
+
+local function escape(root, humanoid)
+	S.autoDing = false
+	refreshUi()
+	if S.exitCF then
+		cashOut(root, humanoid, "🚨 شرطة! هروب + تصريف")
+	else
+		local target = S.homeCF or (root.CFrame * CFrame.new(0, 2, -65))
+		teleport(root, humanoid, target)
+		setStatus("🚨 شرطة! تم الهروب (حدد نقطة الخروج)")
+	end
+	S.pausedUntil = os.clock() + 4
+end
+
+-- ================== الحلقة الرئيسية ==================
+local function step()
+	if S.busy or os.clock() < S.pausedUntil then
+		return
+	end
+	if not (S.autoDing or S.autoCash) then
 		return
 	end
 
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
 	if not root or not humanoid or humanoid.Health <= 0 then
 		return
 	end
 
-	local policeDetected, shoppers = scanArea(root)
-	if policeDetected then
-		escapeToSafety(root, humanoid)
-		return
+	S.busy = true
+	local ok, err = pcall(function()
+		local police, shoppers = scanArea(root.Position)
+		if police then
+			escape(root, humanoid)
+			return
+		end
+
+		if not S.autoDing then
+			return
+		end
+
+		local entry = pickShopper(shoppers)
+		if not entry then
+			setStatus("🔎 ما فيه متسوقين قريبين")
+			return
+		end
+
+		-- لا تروح لمتسوق قريب من الشرطة
+		local policeNearTarget = scanArea(entry.part.Position)
+		if policeNearTarget then
+			dinged[entry.model] = true
+			setStatus("⚠️ تخطيت متسوق قريب من الشرطة")
+			return
+		end
+
+		setStatus("📸 تصوير...")
+		local back = root.CFrame
+		local standPos = (entry.part.CFrame * CFrame.new(0, 0, 3.5)).Position
+		local lookAt = Vector3.new(entry.part.Position.X, standPos.Y, entry.part.Position.Z)
+		teleport(root, humanoid, CFrame.lookAt(standPos, lookAt))
+		task.wait(0.1)
+
+		if S.autoDing then
+			performDing()
+			dinged[entry.model] = true
+			S.dingCount += 1
+			S.totalDings += 1
+			task.wait(0.12)
+		end
+
+		teleport(root, humanoid, back)
+
+		if S.autoCash and S.exitCF and S.dingCount >= S.cashEvery then
+			cashOut(root, humanoid)
+		end
+
+		setStatus(("✅ Ding: %d | للتصريف: %d/%d"):format(S.totalDings, S.dingCount, S.cashEvery))
+		task.wait(S.dingDelay)
+	end)
+
+	if not ok then
+		warn("[PHOTO FE] " .. tostring(err))
+		if root then
+			root.Anchored = false
+		end
 	end
-
-	if not autoShootPhoto then
-		return
-	end
-
-	local targetModel, targetPart = selectNextShopper(shoppers)
-	if not targetModel or not targetPart then
-		return
-	end
-
-	isBusy = true
-	local returnCFrame = root.CFrame
-
-	root.Anchored = true
-	local standPosition = targetPart.Position + Vector3.new(0, 1.5, 2.5)
-	root.CFrame = CFrame.lookAt(standPosition, targetPart.Position)
-	task.wait(0.15)
-
-	if autoShootPhoto then
-		performDingClick()
-		dingedNpcs[targetModel] = true
-		task.wait(0.12)
-	end
-
-	root.CFrame = returnCFrame
-	root.Anchored = false
-	clearMotion(root, humanoid)
-
-	task.wait(clickCooldown)
-	isBusy = false
+	S.busy = false
 end
 
--- ================== NEON UI ==================
-local TweenService = game:GetService("TweenService")
-
+-- ================== واجهة النيون ==================
 local NEON = ColorSequence.new({
 	ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 255, 255)),
 	ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 0, 200)),
@@ -223,51 +257,49 @@ local NEON = ColorSequence.new({
 	ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 255, 255)),
 })
 
-local function addCorner(instance, radius)
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, radius)
-	corner.Parent = instance
-	return corner
+local gradients = {}
+
+local function addCorner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
 end
 
-local gradients = {} -- كل التدرجات اللي تدور
-
-local function addNeonStroke(instance, thickness, transparency)
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.new(1, 1, 1)
-	stroke.Thickness = thickness or 1.5
-	stroke.Transparency = transparency or 0
-	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-	stroke.Parent = instance
+local function addNeonStroke(inst, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.new(1, 1, 1)
+	s.Thickness = thickness or 1.5
+	s.Transparency = transparency or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
 	local g = Instance.new("UIGradient")
 	g.Color = NEON
-	g.Parent = stroke
+	g.Parent = s
 	table.insert(gradients, g)
-	return stroke
+	return s
 end
 
-local function addNeonText(label)
-	label.TextColor3 = Color3.new(1, 1, 1)
+local function addGradient(inst)
 	local g = Instance.new("UIGradient")
 	g.Color = NEON
-	g.Parent = label
+	g.Parent = inst
 	table.insert(gradients, g)
-	return g
 end
 
 if playerGui:FindFirstChild("PHOTO_FE") then
 	playerGui.PHOTO_FE:Destroy()
 end
 
+local W, H = 280, 272
+
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "PHOTO_FE"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = playerGui
 
--- الحاوية (تتسحب) + أنيميشن الفتح
 local holder = Instance.new("Frame")
-holder.Size = UDim2.fromOffset(260, 150)
-holder.Position = UDim2.new(0.5, -130, 0.5, -75)
+holder.Size = UDim2.fromOffset(W, H)
+holder.Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2)
 holder.BackgroundTransparency = 1
 holder.Active = true
 holder.Draggable = true
@@ -276,9 +308,8 @@ holder.Parent = screenGui
 local scale = Instance.new("UIScale")
 scale.Scale = 0
 scale.Parent = holder
-TweenService:Create(scale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
+TweenService:Create(scale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 
--- توهج خارجي (glow) ينبض
 local glow = Instance.new("Frame")
 glow.Size = UDim2.new(1, 16, 1, 16)
 glow.Position = UDim2.fromOffset(-8, -8)
@@ -288,15 +319,9 @@ glow.BorderSizePixel = 0
 glow.ZIndex = 0
 glow.Parent = holder
 addCorner(glow, 18)
-do
-	local g = Instance.new("UIGradient")
-	g.Color = NEON
-	g.Parent = glow
-	table.insert(gradients, g)
-end
-TweenService:Create(glow, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {BackgroundTransparency = 0.93}):Play()
+addGradient(glow)
+TweenService:Create(glow, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { BackgroundTransparency = 0.93 }):Play()
 
--- الإطار الرئيسي
 local frame = Instance.new("Frame")
 frame.Size = UDim2.fromScale(1, 1)
 frame.BackgroundColor3 = Color3.fromRGB(8, 8, 14)
@@ -307,14 +332,12 @@ frame.Parent = holder
 addCorner(frame, 12)
 addNeonStroke(frame, 2, 0)
 
--- نجوم/جزيئات نيون تتحرك بالخلفية
+-- جزيئات نيون بالخلفية
 local particles = {}
-for i = 1, 16 do
+for _ = 1, 18 do
 	local p = Instance.new("Frame")
 	local s = math.random(2, 4)
 	p.Size = UDim2.fromOffset(s, s)
-	p.Position = UDim2.fromOffset(math.random(0, 260), math.random(0, 150))
-	p.BackgroundColor3 = Color3.fromHSV(math.random(), 1, 1)
 	p.BackgroundTransparency = math.random(30, 70) / 100
 	p.BorderSizePixel = 0
 	p.ZIndex = 1
@@ -324,26 +347,33 @@ for i = 1, 16 do
 		obj = p,
 		speed = math.random(10, 35),
 		drift = math.random(-10, 10),
-		x = p.Position.X.Offset,
-		y = p.Position.Y.Offset,
+		x = math.random(0, W),
+		y = math.random(0, H),
 		hue = math.random(),
 	})
 end
 
--- العنوان (نيون يتحرك)
-local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -60, 0, 26)
-titleLabel.Position = UDim2.fromOffset(12, 6)
-titleLabel.BackgroundTransparency = 1
-titleLabel.Text = "⚡ PHOTO FE"
-titleLabel.Font = Enum.Font.GothamBlack
-titleLabel.TextSize = 17
-titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.ZIndex = 3
-titleLabel.Parent = frame
-addNeonText(titleLabel)
+local function makeLabel(text, x, y, w, h, size, font)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.fromOffset(w, h)
+	l.Position = UDim2.fromOffset(x, y)
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextColor3 = Color3.new(1, 1, 1)
+	l.Font = font or Enum.Font.GothamBold
+	l.TextSize = size or 12
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.ZIndex = 3
+	l.Parent = frame
+	return l
+end
 
--- لمبة الحالة (LED)
+local title = makeLabel("⚡ PHOTO FE v2", 12, 6, 200, 26, 17, Enum.Font.GothamBlack)
+addGradient(title)
+
+local statusLabel = makeLabel("جاهز", 12, 34, W - 24, 16, 11, Enum.Font.Gotham)
+statusLabel.TextColor3 = Color3.fromRGB(0, 255, 255)
+
 local led = Instance.new("Frame")
 led.Size = UDim2.fromOffset(10, 10)
 led.Position = UDim2.new(1, -24, 0, 14)
@@ -357,138 +387,173 @@ ledStroke.Color = led.BackgroundColor3
 ledStroke.Thickness = 3
 ledStroke.Transparency = 0.5
 ledStroke.Parent = led
-TweenService:Create(ledStroke, TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {Transparency = 0.9}):Play()
+TweenService:Create(ledStroke, TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Transparency = 0.9 }):Play()
 
--- زر التشغيل
-local toggleButton = Instance.new("TextButton")
-toggleButton.Size = UDim2.new(1, -24, 0, 38)
-toggleButton.Position = UDim2.fromOffset(12, 40)
-toggleButton.Text = "auto shoot photo: OFF"
-toggleButton.BackgroundColor3 = Color3.fromRGB(20, 20, 32)
-toggleButton.TextColor3 = Color3.new(1, 1, 1)
-toggleButton.Font = Enum.Font.GothamBold
-toggleButton.TextSize = 13
-toggleButton.BorderSizePixel = 0
-toggleButton.AutoButtonColor = false
-toggleButton.ZIndex = 3
-toggleButton.Parent = frame
-addCorner(toggleButton, 9)
-local toggleStroke = addNeonStroke(toggleButton, 1.5, 0.15)
-
--- المسافة
-local distanceLabel = Instance.new("TextLabel")
-distanceLabel.Size = UDim2.fromOffset(150, 28)
-distanceLabel.Position = UDim2.fromOffset(12, 88)
-distanceLabel.BackgroundTransparency = 1
-distanceLabel.Text = "المسافة: 45"
-distanceLabel.TextColor3 = Color3.fromRGB(0, 255, 255)
-distanceLabel.Font = Enum.Font.GothamBold
-distanceLabel.TextSize = 13
-distanceLabel.TextXAlignment = Enum.TextXAlignment.Left
-distanceLabel.ZIndex = 3
-distanceLabel.Parent = frame
-
-local function makeSmallButton(text, x)
-	local b = Instance.new("TextButton")
-	b.Size = UDim2.fromOffset(34, 28)
-	b.Position = UDim2.new(1, x, 0, 88)
-	b.Text = text
-	b.BackgroundColor3 = Color3.fromRGB(20, 20, 32)
-	b.TextColor3 = Color3.fromRGB(0, 255, 255)
-	b.Font = Enum.Font.GothamBlack
-	b.TextSize = 16
-	b.BorderSizePixel = 0
-	b.AutoButtonColor = false
-	b.ZIndex = 3
-	b.Parent = frame
-	addCorner(b, 7)
-	addNeonStroke(b, 1.2, 0.2)
-	b.MouseEnter:Connect(function()
-		TweenService:Create(b, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(50, 30, 90)}):Play()
-	end)
-	b.MouseLeave:Connect(function()
-		TweenService:Create(b, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(20, 20, 32)}):Play()
-	end)
-	return b
-end
-
-local minusButton = makeSmallButton("-", -84)
-local plusButton = makeSmallButton("+", -46)
-
-local hintLabel = Instance.new("TextLabel")
-hintLabel.Size = UDim2.new(1, -24, 0, 16)
-hintLabel.Position = UDim2.fromOffset(12, 126)
-hintLabel.BackgroundTransparency = 1
-hintLabel.Text = "إخفاء/إظهار: RightShift"
-hintLabel.TextColor3 = Color3.fromRGB(150, 150, 190)
-hintLabel.Font = Enum.Font.Gotham
-hintLabel.TextSize = 10
-hintLabel.TextXAlignment = Enum.TextXAlignment.Left
-hintLabel.ZIndex = 3
-hintLabel.Parent = frame
-
--- أنيميشن الأزرار (ضغط + هوفر)
 local function bounce(btn)
 	local s = Instance.new("UIScale")
 	s.Parent = btn
 	btn.MouseButton1Down:Connect(function()
-		TweenService:Create(s, TweenInfo.new(0.08), {Scale = 0.92}):Play()
+		TweenService:Create(s, TweenInfo.new(0.08), { Scale = 0.92 }):Play()
 	end)
 	btn.MouseButton1Up:Connect(function()
-		TweenService:Create(s, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
+		TweenService:Create(s, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 	end)
 end
-bounce(toggleButton); bounce(minusButton); bounce(plusButton)
 
-refreshToggleUi = function()
-	local on = autoShootPhoto
-	toggleButton.Text = on and "auto shoot photo: ON" or "auto shoot photo: OFF"
-	TweenService:Create(toggleButton, TweenInfo.new(0.3), {
-		BackgroundColor3 = on and Color3.fromRGB(0, 200, 160) or Color3.fromRGB(20, 20, 32),
-		TextColor3 = on and Color3.new(0, 0, 0) or Color3.new(1, 1, 1),
-	}):Play()
-	local ledColor = on and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 40, 80)
-	TweenService:Create(led, TweenInfo.new(0.3), {BackgroundColor3 = ledColor}):Play()
-	ledStroke.Color = ledColor
+local function makeButton(text, x, y, w, h, size)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(w, h)
+	b.Position = UDim2.fromOffset(x, y)
+	b.Text = text
+	b.BackgroundColor3 = Color3.fromRGB(20, 20, 32)
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = size or 12
+	b.BorderSizePixel = 0
+	b.AutoButtonColor = false
+	b.ZIndex = 3
+	b.Parent = frame
+	addCorner(b, 8)
+	addNeonStroke(b, 1.3, 0.15)
+	bounce(b)
+	b.MouseEnter:Connect(function()
+		if not b:GetAttribute("on") then
+			TweenService:Create(b, TweenInfo.new(0.15), { BackgroundColor3 = Color3.fromRGB(45, 30, 85) }):Play()
+		end
+	end)
+	b.MouseLeave:Connect(function()
+		if not b:GetAttribute("on") then
+			TweenService:Create(b, TweenInfo.new(0.15), { BackgroundColor3 = Color3.fromRGB(20, 20, 32) }):Play()
+		end
+	end)
+	return b
 end
 
-toggleButton.MouseButton1Click:Connect(function()
-	autoShootPhoto = not autoShootPhoto
-	if autoShootPhoto and player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
-		safeCFrame = player.Character.HumanoidRootPart.CFrame
-	end
-	refreshToggleUi()
-end)
+local dingBtn = makeButton("auto ding: OFF", 12, 56, W - 24, 36, 13)
+local cashBtn = makeButton("auto cashout: OFF", 12, 98, W - 24, 36, 13)
+local exitBtn = makeButton("📍 نقطة الخروج", 12, 140, 124, 30, 11)
+local homeBtn = makeButton("🏠 نقطة الرجوع", 144, 140, 124, 30, 11)
 
-minusButton.MouseButton1Click:Connect(function()
-	nearDistance = math.max(10, nearDistance - 5)
-	distanceLabel.Text = "المسافة: " .. nearDistance
-end)
+local distLabel = makeLabel("المسافة: 45", 12, 180, 150, 28, 12)
+distLabel.TextColor3 = Color3.fromRGB(0, 255, 255)
+local distMinus = makeButton("-", W - 84, 180, 34, 28, 16)
+local distPlus = makeButton("+", W - 46, 180, 34, 28, 16)
 
-plusButton.MouseButton1Click:Connect(function()
-	nearDistance = math.min(120, nearDistance + 5)
-	distanceLabel.Text = "المسافة: " .. nearDistance
-end)
+local cashLabel = makeLabel("تصريف كل: 8", 12, 214, 150, 28, 12)
+cashLabel.TextColor3 = Color3.fromRGB(255, 0, 200)
+local cashMinus = makeButton("-", W - 84, 214, 34, 28, 16)
+local cashPlus = makeButton("+", W - 46, 214, 34, 28, 16)
 
--- إخفاء/إظهار بأنيميشن
-local shown = true
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if not gameProcessed and input.KeyCode == menuKey and screenGui.Parent then
-		shown = not shown
-		if shown then
-			holder.Visible = true
-			TweenService:Create(scale, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
-		else
-			local t = TweenService:Create(scale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Scale = 0})
-			t:Play()
-			t.Completed:Connect(function()
-				if not shown then holder.Visible = false end
-			end)
+local hint = makeLabel("إخفاء/إظهار: RightShift", 12, 250, W - 24, 16, 10, Enum.Font.Gotham)
+hint.TextColor3 = Color3.fromRGB(150, 150, 190)
+
+local function paintToggle(btn, on, onText, offText)
+	btn:SetAttribute("on", on)
+	btn.Text = on and onText or offText
+	TweenService:Create(btn, TweenInfo.new(0.3), {
+		BackgroundColor3 = on and Color3.fromRGB(0, 220, 170) or Color3.fromRGB(20, 20, 32),
+		TextColor3 = on and Color3.new(0, 0, 0) or Color3.new(1, 1, 1),
+	}):Play()
+end
+
+refreshUi = function()
+	paintToggle(dingBtn, S.autoDing, "auto ding: ON", "auto ding: OFF")
+	paintToggle(cashBtn, S.autoCash, "auto cashout: ON", "auto cashout: OFF")
+	local running = S.autoDing or S.autoCash
+	local c = running and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 40, 80)
+	TweenService:Create(led, TweenInfo.new(0.3), { BackgroundColor3 = c }):Play()
+	ledStroke.Color = c
+	distLabel.Text = "المسافة: " .. S.nearDistance
+	cashLabel.Text = "تصريف كل: " .. S.cashEvery
+end
+
+setStatus = function(t)
+	statusLabel.Text = t
+end
+
+local function getRootNow()
+	local c = player.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+dingBtn.MouseButton1Click:Connect(function()
+	S.autoDing = not S.autoDing
+	if S.autoDing then
+		local r = getRootNow()
+		if r and not S.homeCF then
+			S.homeCF = r.CFrame
 		end
+		setStatus("▶️ شغال")
+	else
+		setStatus("⏸️ متوقف")
+	end
+	refreshUi()
+end)
+
+cashBtn.MouseButton1Click:Connect(function()
+	if not S.autoCash and not S.exitCF then
+		setStatus("⚠️ حدد نقطة الخروج أولاً (وقف برا الباب)")
+		return
+	end
+	S.autoCash = not S.autoCash
+	refreshUi()
+end)
+
+exitBtn.MouseButton1Click:Connect(function()
+	local r = getRootNow()
+	if r then
+		S.exitCF = r.CFrame
+		setStatus("✅ تم حفظ نقطة الخروج")
 	end
 end)
 
--- حلقة الحركة: تدوير النيون + الجزيئات + الألوان
+homeBtn.MouseButton1Click:Connect(function()
+	local r = getRootNow()
+	if r then
+		S.homeCF = r.CFrame
+		setStatus("✅ تم حفظ نقطة الرجوع")
+	end
+end)
+
+distMinus.MouseButton1Click:Connect(function()
+	S.nearDistance = math.max(10, S.nearDistance - 5)
+	refreshUi()
+end)
+distPlus.MouseButton1Click:Connect(function()
+	S.nearDistance = math.min(120, S.nearDistance + 5)
+	refreshUi()
+end)
+cashMinus.MouseButton1Click:Connect(function()
+	S.cashEvery = math.max(1, S.cashEvery - 1)
+	refreshUi()
+end)
+cashPlus.MouseButton1Click:Connect(function()
+	S.cashEvery = math.min(60, S.cashEvery + 1)
+	refreshUi()
+end)
+
+-- إخفاء/إظهار
+local shown = true
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp or input.KeyCode ~= S.menuKey or not screenGui.Parent then
+		return
+	end
+	shown = not shown
+	if shown then
+		holder.Visible = true
+		TweenService:Create(scale, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+	else
+		local t = TweenService:Create(scale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.In), { Scale = 0 })
+		t:Play()
+		t.Completed:Connect(function()
+			if not shown then
+				holder.Visible = false
+			end
+		end)
+	end
+end)
+
+-- حركة النيون
 local rot = 0
 local conn
 conn = RunService.RenderStepped:Connect(function(dt)
@@ -501,11 +566,11 @@ conn = RunService.RenderStepped:Connect(function(dt)
 		g.Rotation = rot
 	end
 	for _, p in ipairs(particles) do
-		p.y = p.y - p.speed * dt
-		p.x = p.x + p.drift * dt
+		p.y -= p.speed * dt
+		p.x += p.drift * dt
 		if p.y < -6 then
-			p.y = 156
-			p.x = math.random(0, 260)
+			p.y = H + 6
+			p.x = math.random(0, W)
 		end
 		p.hue = (p.hue + dt * 0.2) % 1
 		p.obj.Position = UDim2.fromOffset(p.x, p.y)
@@ -513,9 +578,12 @@ conn = RunService.RenderStepped:Connect(function(dt)
 	end
 end)
 
+refreshUi()
+
+-- حلقة التشغيل
 task.spawn(function()
 	while screenGui.Parent do
-		stepAutomation()
-		task.wait(0.35)
+		step()
+		task.wait(0.3)
 	end
 end)
