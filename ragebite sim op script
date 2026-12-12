@@ -377,6 +377,177 @@ local function tryDing(entry, root, humanoid)
 	return verified
 end
 
+-- ===== منع/إغلاق المتجر اللي يفتح لما ننتقل برا =====
+local GuiService = game:GetService("GuiService")
+local guiBase = nil
+
+local SHOP_WORDS = { "shop", "store", "upgrade", "market", "متجر", "محل" }
+local CLOSE_WORDS = { "close", "exit", "x", "✕", "✖", "×", "اغلاق", "إغلاق", "اغلق" }
+
+local function effVisible(d)
+	local cur = d
+	while cur and cur ~= playerGui do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		if cur:IsA("ScreenGui") and not cur.Enabled then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return cur == playerGui
+end
+
+local function isMine(d)
+	return d:FindFirstAncestor("PHOTO_FE") ~= nil
+end
+
+-- يحفظ الواجهات الظاهرة حالياً (عشان نعرف أي شي انفتح بعدها)
+local function snapshotGuis()
+	local set = {}
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if d:IsA("GuiObject") and not isMine(d) and effVisible(d) then
+			set[d] = true
+		end
+	end
+	guiBase = set
+end
+
+local function findNewPanels()
+	local out = {}
+	if not guiBase then
+		return out
+	end
+	local vp = workspace.CurrentCamera.ViewportSize
+	local area = vp.X * vp.Y
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if (d:IsA("Frame") or d:IsA("ScrollingFrame") or d:IsA("CanvasGroup") or d:IsA("ImageLabel"))
+			and not guiBase[d] and not isMine(d) and effVisible(d) then
+			local n = string.lower(d.Name)
+			local named = false
+			for _, w in ipairs(SHOP_WORDS) do
+				if string.find(n, w, 1, true) then
+					named = true
+					break
+				end
+			end
+			local big = d.AbsoluteSize.X * d.AbsoluteSize.Y >= area * 0.2
+			if big or named then
+				table.insert(out, d)
+			end
+		end
+	end
+	return out
+end
+
+local function isCloseButton(b)
+	if not (b:IsA("TextButton") or b:IsA("ImageButton")) then
+		return false
+	end
+	local n = string.lower(b.Name)
+	local t = b:IsA("TextButton") and string.lower((string.gsub(b.Text, "%s", ""))) or ""
+	for _, w in ipairs(CLOSE_WORDS) do
+		if (utf8.len(w) or 2) <= 1 then
+			if n == w or t == w then
+				return true
+			end
+		elseif string.find(n, w, 1, true) or string.find(t, w, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function pressGui(b)
+	local fired = false
+	if typeof(firesignal) == "function" then
+		fired = pcall(function()
+			firesignal(b.MouseButton1Click)
+			firesignal(b.Activated)
+		end)
+	end
+	if not fired then
+		local pos = b.AbsolutePosition + b.AbsoluteSize / 2
+		local sg = b:FindFirstAncestorOfClass("ScreenGui")
+		if sg and not sg.IgnoreGuiInset then
+			pos += GuiService:GetGuiInset()
+		end
+		VirtualInputManager:SendMouseMoveEvent(pos.X, pos.Y, game)
+		task.wait(0.03)
+		VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+		task.wait(0.05)
+		VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+	end
+end
+
+-- يقفل أي لوحة انفتحت (المتجر): زر الإغلاق أول، وإذا ما نفع يخفيها
+local function closeNewPanels()
+	local panels = findNewPanels()
+	if #panels == 0 then
+		return 0
+	end
+	local set = {}
+	for _, p in ipairs(panels) do
+		set[p] = true
+	end
+	local closed = 0
+	for _, panel in ipairs(panels) do
+		local nested = false
+		local a = panel.Parent
+		while a and a ~= playerGui do
+			if set[a] then
+				nested = true
+				break
+			end
+			a = a.Parent
+		end
+		if not nested and effVisible(panel) then
+			local scope = panel:FindFirstAncestorOfClass("ScreenGui") or panel
+			for _, d in ipairs(scope:GetDescendants()) do
+				if isCloseButton(d) and effVisible(d) then
+					pressGui(d)
+					task.wait(0.25)
+					break
+				end
+			end
+			if effVisible(panel) then
+				panel.Visible = false
+			end
+			closed += 1
+		end
+	end
+	return closed
+end
+
+-- يعطّل ProximityPrompt اللي حول نقطة الخروج مؤقتاً
+local disabledPrompts = {}
+local function suppressPrompts(center, radius)
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Enabled then
+			local par = d.Parent
+			local pos
+			if par and par:IsA("BasePart") then
+				pos = par.Position
+			elseif par and par:IsA("Attachment") then
+				pos = par.WorldPosition
+			end
+			if pos and (pos - center).Magnitude <= radius then
+				d.Enabled = false
+				table.insert(disabledPrompts, d)
+			end
+		end
+	end
+end
+
+local function restorePrompts()
+	for _, d in ipairs(disabledPrompts) do
+		if d.Parent then
+			d.Enabled = true
+		end
+	end
+	table.clear(disabledPrompts)
+end
+
 -- ================== التصريف والهروب ==================
 -- ينتقل لبرا الباب الأمامي، ينتظر (الفيوز تتحول كاش)، ثم يرجع للمحل
 local function cashOut(root, humanoid, reason)
@@ -385,10 +556,22 @@ local function cashOut(root, humanoid, reason)
 	end
 	setStatus(reason or "💰 تصريف الفيوز...")
 	local back = S.homeCF or root.CFrame
+	snapshotGuis()
+	suppressPrompts(S.exitCF.Position, 40)
 	teleport(root, humanoid, S.exitCF)
 	humanoid:MoveTo(S.exitCF.Position + S.exitCF.LookVector * 6)
-	task.wait(S.cashWait)
+
+	-- أثناء الانتظار: أي متجر ينفتح نقفله
+	local t0 = os.clock()
+	while os.clock() - t0 < S.cashWait do
+		closeNewPanels()
+		task.wait(0.3)
+	end
+
 	teleport(root, humanoid, back)
+	task.wait(0.2)
+	closeNewPanels()
+	restorePrompts()
 	S.dingCount = 0
 	return true
 end
@@ -445,6 +628,14 @@ local function step()
 		if policeNearTarget then
 			dinged[entry.model] = true
 			setStatus("⚠️ تخطيت متسوق قريب من الشرطة")
+			return
+		end
+
+		-- لو في متجر مفتوح نقفله قبل الضغط (وإلا الكلك يروح له)
+		closeNewPanels()
+		if #findNewPanels() > 0 then
+			setStatus("🛒 المتجر مفتوح وما قدرت أقفله، اقفله يدوي")
+			task.wait(1)
 			return
 		end
 
@@ -735,6 +926,7 @@ local function toggleDing()
 		if r and not S.homeCF then
 			S.homeCF = r.CFrame
 		end
+		snapshotGuis()
 		setStatus("▶️ شغال")
 	else
 		setStatus("⏸️ متوقف")
@@ -748,6 +940,9 @@ local function toggleCash()
 		return
 	end
 	S.autoCash = not S.autoCash
+	if S.autoCash then
+		snapshotGuis()
+	end
 	refreshUi()
 end
 
